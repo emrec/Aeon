@@ -1,7 +1,20 @@
 import { useState, useMemo } from "react";
-import { Play, Pause, Trash2, HardDrive, Copy, Check, Film, Search, ArrowUpDown, AlertTriangle, X } from "lucide-react";
+import {
+  Play,
+  Pause,
+  Trash2,
+  HardDrive,
+  Copy,
+  Check,
+  Film,
+  Search,
+  ArrowUpDown,
+  AlertTriangle,
+  X,
+  FolderOpen,
+} from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import { TransferItem } from "./BottomInspector";
+import { ToastKind, TransferItem } from "../types";
 import { formatBytes } from "../utils/format";
 
 interface TransfersViewProps {
@@ -11,6 +24,7 @@ interface TransfersViewProps {
   onStreamMedia?: (t: TransferItem) => void;
   statusFilter: string;
   onRefresh: () => void;
+  onNotify: (kind: ToastKind, text: string) => void;
 }
 
 type SortKey = "name" | "size" | "progress" | "status" | "speed" | "peers";
@@ -22,6 +36,7 @@ export function TransfersView({
   onStreamMedia,
   statusFilter,
   onRefresh,
+  onNotify,
 }: TransfersViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -34,9 +49,10 @@ export function TransfersView({
     e.stopPropagation();
     try {
       await invoke("pause_transfer", { id: item.id, isTorrent: item.is_torrent });
+      onNotify("info", `Paused "${item.name}"`);
       onRefresh();
     } catch (err) {
-      console.error(err);
+      onNotify("error", `Failed to pause transfer: ${err}`);
     }
   };
 
@@ -44,9 +60,21 @@ export function TransfersView({
     e.stopPropagation();
     try {
       await invoke("resume_transfer", { id: item.id, isTorrent: item.is_torrent });
+      onNotify("success", `Resumed "${item.name}"`);
       onRefresh();
     } catch (err) {
-      console.error(err);
+      onNotify("error", `Failed to resume transfer: ${err}`);
+    }
+  };
+
+  const handleOpenFolder = async (e: React.MouseEvent, item: TransferItem) => {
+    e.stopPropagation();
+    try {
+      await invoke("open_transfer_folder", {
+        path: item.exported_path || item.output_folder || "",
+      });
+    } catch (err) {
+      onNotify("error", `Failed to open folder: ${err}`);
     }
   };
 
@@ -61,18 +89,26 @@ export function TransfersView({
       if (selectedTransfer?.id === deleteTarget.id) {
         onSelectTransfer(null);
       }
+      onNotify(
+        "info",
+        deleteFromDisk
+          ? `Removed "${deleteTarget.name}" and deleted files`
+          : `Removed "${deleteTarget.name}" from list`
+      );
       setDeleteTarget(null);
       setDeleteFromDisk(false);
       onRefresh();
     } catch (err) {
-      console.error(err);
+      onNotify("error", `Failed to remove transfer: ${err}`);
     }
   };
 
-  const copyHash = (e: React.MouseEvent, hash: string) => {
+  const copyHash = (e: React.MouseEvent, item: TransferItem) => {
     e.stopPropagation();
-    navigator.clipboard.writeText(hash);
-    setCopiedId(hash);
+    const copyVal = item.ticket || item.hash;
+    navigator.clipboard.writeText(copyVal);
+    setCopiedId(item.id);
+    onNotify("info", item.ticket ? "Iroh ticket copied to clipboard" : "InfoHash copied to clipboard");
     setTimeout(() => setCopiedId(null), 2000);
   };
 
@@ -85,7 +121,6 @@ export function TransfersView({
     }
   };
 
-  // Filter and sort transfers
   const filteredTransfers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = transfers.filter((t) => {
@@ -136,7 +171,7 @@ export function TransfersView({
       <div className="grid grid-cols-12 gap-2 px-4 py-2 border-b border-slate-800/80 bg-slate-900/60 text-[10px] font-bold text-slate-400 uppercase tracking-wider select-none shrink-0">
         <button
           onClick={() => toggleSort("name")}
-          className="col-span-4 flex items-center gap-1 hover:text-white cursor-pointer text-left"
+          className="col-span-3 flex items-center gap-1 hover:text-white cursor-pointer text-left"
         >
           <span>Name</span>
           <ArrowUpDown size={10} className={sortKey === "name" ? "text-blue-400" : "opacity-40"} />
@@ -165,7 +200,7 @@ export function TransfersView({
           onClick={() => toggleSort("speed")}
           className="col-span-1 flex items-center justify-end gap-1 hover:text-white cursor-pointer"
         >
-          <span>Down Speed</span>
+          <span>Down</span>
           <ArrowUpDown size={10} className={sortKey === "speed" ? "text-blue-400" : "opacity-40"} />
         </button>
         <button
@@ -176,7 +211,7 @@ export function TransfersView({
           <ArrowUpDown size={10} className={sortKey === "peers" ? "text-blue-400" : "opacity-40"} />
         </button>
         <div className="col-span-1 text-right">ETA</div>
-        <div className="col-span-1 text-right">Actions</div>
+        <div className="col-span-2 text-right">Actions</div>
       </div>
 
       {/* Table Body */}
@@ -184,9 +219,9 @@ export function TransfersView({
         {filteredTransfers.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center p-8 text-center text-slate-500">
             <HardDrive size={32} className="text-slate-600 mb-2" />
-            <h4 className="text-sm font-semibold text-slate-300">No transfers match this filter</h4>
+            <h4 className="text-sm font-semibold text-slate-300">No transfers in this view</h4>
             <p className="text-xs text-slate-500 mt-1 max-w-sm">
-              Use "Add Magnet / Ticket" or drop a .torrent file to begin downloading.
+              Click "Add Magnet / Ticket", open a .torrent file, or drop a .torrent anywhere on the window.
             </p>
           </div>
         ) : (
@@ -202,7 +237,7 @@ export function TransfersView({
                 }`}
               >
                 {/* Name & Protocol */}
-                <div className="col-span-4 flex items-center gap-2 min-w-0">
+                <div className="col-span-3 flex items-center gap-2 min-w-0">
                   <span
                     className={`px-1.5 py-0.5 text-[9px] font-bold rounded uppercase tracking-wider shrink-0 border ${
                       item.protocol === "BitTorrent"
@@ -212,7 +247,7 @@ export function TransfersView({
                   >
                     {item.protocol === "BitTorrent" ? "Torrent" : "Iroh"}
                   </span>
-                  <span className="font-medium text-slate-200 truncate" title={item.name}>
+                  <span className="font-medium text-slate-200 truncate" title={item.error || item.name}>
                     {item.name}
                   </span>
                 </div>
@@ -227,7 +262,9 @@ export function TransfersView({
                   <div className="flex-1 bg-slate-850 rounded-full h-2 overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all duration-300 ${
-                        isPaused
+                        item.status === "Error"
+                          ? "bg-red-500"
+                          : isPaused
                           ? "bg-amber-500/70"
                           : item.progress >= 100
                           ? "bg-emerald-500"
@@ -244,6 +281,7 @@ export function TransfersView({
                 {/* Status */}
                 <div className="col-span-1 text-center">
                   <span
+                    title={item.error || item.status}
                     className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
                       item.status === "Seeding" || item.status === "Completed"
                         ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
@@ -263,7 +301,7 @@ export function TransfersView({
                   {item.down_speed}
                 </div>
 
-                {/* Seeds / Peers */}
+                {/* Peers */}
                 <div className="col-span-1 text-right font-mono text-slate-400 text-[11px] truncate">
                   <span className="text-slate-200 font-semibold">{item.peers}</span> ({item.seeds})
                 </div>
@@ -274,7 +312,7 @@ export function TransfersView({
                 </div>
 
                 {/* Actions */}
-                <div className="col-span-1 flex items-center justify-end gap-1.5 shrink-0">
+                <div className="col-span-2 flex items-center justify-end gap-1 shrink-0">
                   {onStreamMedia && (
                     <button
                       onClick={(e) => {
@@ -287,6 +325,14 @@ export function TransfersView({
                       <Film size={13} />
                     </button>
                   )}
+
+                  <button
+                    onClick={(e) => handleOpenFolder(e, item)}
+                    title="Open Folder"
+                    className="p-1 text-slate-400 hover:text-amber-300 hover:bg-slate-800 rounded transition-colors cursor-pointer"
+                  >
+                    <FolderOpen size={13} />
+                  </button>
 
                   {isPaused ? (
                     <button
@@ -307,11 +353,11 @@ export function TransfersView({
                   )}
 
                   <button
-                    onClick={(e) => copyHash(e, item.hash)}
-                    title="Copy Magnet/Ticket"
+                    onClick={(e) => copyHash(e, item)}
+                    title={item.ticket ? "Copy Iroh Ticket" : "Copy InfoHash"}
                     className="p-1 text-slate-400 hover:text-white hover:bg-slate-800 rounded transition-colors cursor-pointer"
                   >
-                    {copiedId === item.hash ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+                    {copiedId === item.id ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
                   </button>
 
                   <button
@@ -359,17 +405,15 @@ export function TransfersView({
               </div>
             </div>
 
-            {deleteTarget.is_torrent && (
-              <label className="flex items-center gap-2.5 p-3 my-4 rounded-xl bg-slate-900/70 border border-slate-800 cursor-pointer text-xs text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={deleteFromDisk}
-                  onChange={(e) => setDeleteFromDisk(e.target.checked)}
-                  className="rounded accent-red-500 cursor-pointer"
-                />
-                <span>Also permanently delete downloaded files from disk</span>
-              </label>
-            )}
+            <label className="flex items-center gap-2.5 p-3 my-4 rounded-xl bg-slate-900/70 border border-slate-800 cursor-pointer text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={deleteFromDisk}
+                onChange={(e) => setDeleteFromDisk(e.target.checked)}
+                className="rounded accent-red-500 cursor-pointer"
+              />
+              <span>Also permanently delete downloaded file(s) from disk</span>
+            </label>
 
             <div className="flex justify-end gap-2.5 mt-4">
               <button

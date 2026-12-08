@@ -1,55 +1,32 @@
-import { useState, useEffect, useMemo } from "react";
-import { Search as SearchIcon, File as FileIcon, Star, MessageSquare, Loader2, ShieldCheck, CheckCircle2 } from "lucide-react";
+import { useState, useEffect, useMemo, useCallback } from "react";
+import { Search as SearchIcon, File as FileIcon, Loader2, ShieldCheck, ShieldX, Download } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "../utils/format";
+import { FileMetadata, ToastKind } from "../types";
 
-function deterministicSeeders(hash: string, isTrusted: boolean): number {
-  let sum = 0;
-  for (let i = 0; i < Math.min(hash.length, 16); i++) {
-    sum += hash.charCodeAt(i);
-  }
-  return (sum % 9) + (isTrusted ? 5 : 2);
+interface SearchProps {
+  onDownloadStarted: () => void;
+  onNotify: (kind: ToastKind, text: string) => void;
 }
 
-export function Search() {
+export function Search({ onDownloadStarted, onNotify }: SearchProps) {
   const [query, setQuery] = useState("");
-  const [rawResults, setRawResults] = useState<any[]>([]);
+  const [rawResults, setRawResults] = useState<FileMetadata[]>([]);
   const [activeChannel, setActiveChannel] = useState("Software");
   const [loading, setLoading] = useState(false);
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  const showToast = (msg: string) => {
-    setToastMsg(msg);
-    setTimeout(() => setToastMsg(null), 3500);
-  };
-
-  const fetchResults = async () => {
+  const fetchResults = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await invoke<any[]>("query", { channel: activeChannel });
-
-      const mapped = res.map((meta) => {
-        const trusted = Boolean(meta.is_trusted);
-        return {
-          hash: meta.hash,
-          name: meta.name,
-          size: meta.size > 0 ? formatBytes(meta.size) : "Unknown size",
-          seeders: deterministicSeeders(meta.hash || meta.name, trusted),
-          rating: trusted ? "5.0" : "4.6",
-          comments: trusted ? 4 : 1,
-          channel: meta.channel,
-          pubkey: meta.pubkey || "nostr...peer",
-          is_trusted: trusted,
-        };
-      });
-
-      setRawResults(mapped);
+      const res = await invoke<FileMetadata[]>("query", { channel: activeChannel });
+      setRawResults(res || []);
     } catch (err) {
-      console.error("Query failed", err);
+      onNotify("error", `Nostr query failed: ${err}`);
+      setRawResults([]);
     } finally {
       setLoading(false);
     }
-  };
+  }, [activeChannel, onNotify]);
 
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -57,46 +34,58 @@ export function Search() {
     return rawResults.filter(
       (item) =>
         item.name.toLowerCase().includes(q) ||
-        item.hash.toLowerCase().includes(q)
+        item.hash.toLowerCase().includes(q) ||
+        (item.author_alias && item.author_alias.toLowerCase().includes(q))
     );
   }, [rawResults, query]);
 
   useEffect(() => {
     fetchResults();
-  }, [activeChannel]);
+  }, [fetchResults]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     fetchResults();
   };
 
-  const handleDownload = async (hash: string, name: string) => {
+  const handleDownload = async (file: FileMetadata) => {
     try {
-      await invoke("download", { hash, outputFolder: null });
-      showToast(`Started downloading "${name}"`);
+      await invoke("download", {
+        hash: file.hash,
+        outputFolder: null,
+        displayName: file.name,
+      });
+      onNotify("success", `Started downloading "${file.name}"`);
+      onDownloadStarted();
     } catch (err) {
-      console.error("Failed to download", err);
-      showToast("Error starting download: " + err);
+      onNotify("error", `Error starting download: ${err}`);
+    }
+  };
+
+  const handleBlockAuthor = async (file: FileMetadata) => {
+    if (!file.pubkey_hex) return;
+    try {
+      await invoke("block_trust_node", {
+        pubkey: file.pubkey_hex,
+        alias: file.author_alias || file.pubkey,
+        reason: `Blocked from #${activeChannel.toLowerCase()} search results`,
+      });
+      setRawResults((prev) => prev.filter((item) => item.pubkey_hex !== file.pubkey_hex));
+      onNotify("info", `Blocked author ${file.pubkey} in Web of Trust`);
+    } catch (err) {
+      onNotify("error", `Failed to block author: ${err}`);
     }
   };
 
   const channels = ["General", "Software", "Media", "Gaming", "Documents"];
 
   return (
-    <div className="p-8 h-full flex flex-col relative animate-fade-in">
-      {/* Toast Notification */}
-      {toastMsg && (
-        <div className="fixed top-6 right-6 z-50 px-4 py-3 bg-slate-900/95 border border-emerald-500/40 text-emerald-300 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs font-semibold">
-          <CheckCircle2 size={16} className="text-emerald-400 shrink-0" />
-          <span>{toastMsg}</span>
-        </div>
-      )}
-
+    <div className="p-8 h-full flex flex-col relative">
       <div className="mb-8 flex justify-between items-center z-10">
         <div>
           <h2 className="text-3xl font-extrabold tracking-tight text-white">Discover</h2>
           <p className="text-[#94a3b8] mt-1 text-sm">
-            Decentralized index catalogs synced via Nostr relays & filtered by your Web of Trust
+            Decentralized NIP-94 file index synced via Nostr relays & filtered by your Web of Trust
           </p>
         </div>
       </div>
@@ -124,8 +113,8 @@ export function Search() {
         </div>
         <input
           type="text"
-          className="block w-full pl-12 pr-4 py-4 bg-slate-900/40 border border-slate-800 rounded-2xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-base transition-all backdrop-blur-sm"
-          placeholder={`Search inside #${activeChannel.toLowerCase()}...`}
+          className="block w-full pl-12 pr-32 py-4 bg-slate-900/40 border border-slate-800 rounded-2xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500/50 text-base transition-all backdrop-blur-sm"
+          placeholder={`Filter or refresh #${activeChannel.toLowerCase()}...`}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -135,15 +124,15 @@ export function Search() {
           className="absolute inset-y-2 right-2 px-6 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-xl transition-all cursor-pointer glow-blue flex items-center gap-2"
         >
           {loading && <Loader2 size={16} className="animate-spin" />}
-          Search
+          Refresh
         </button>
       </form>
 
       <div className="flex-1 glass-panel rounded-2xl overflow-hidden flex flex-col z-10">
         <div className="grid grid-cols-12 gap-4 p-4 border-b border-slate-850/60 bg-slate-900/30 text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-          <div className="col-span-6">Name</div>
+          <div className="col-span-6">Resource & Publisher</div>
           <div className="col-span-2 text-right">Size</div>
-          <div className="col-span-2 text-right">Swarm Health</div>
+          <div className="col-span-2 text-right">Protocol</div>
           <div className="col-span-2 text-right">Action</div>
         </div>
 
@@ -153,7 +142,7 @@ export function Search() {
               <Loader2 size={32} className="text-blue-500 animate-spin mb-3" />
               <h3 className="text-sm font-semibold text-slate-200">Querying Nostr Relays...</h3>
               <p className="text-xs text-slate-500 max-w-xs mt-1">
-                Connecting to damus.io, nos.lol, primal.net and snort.social...
+                Fetching NIP-94 events from connected relays...
               </p>
             </div>
           ) : results.length === 0 ? (
@@ -161,65 +150,82 @@ export function Search() {
               <div className="w-12 h-12 rounded-full bg-slate-900/60 flex items-center justify-center border border-slate-800 mb-3 text-slate-400">
                 <SearchIcon size={20} />
               </div>
-              <h3 className="text-sm font-semibold text-slate-200">No index matches yet</h3>
+              <h3 className="text-sm font-semibold text-slate-200">No index matches found</h3>
               <p className="text-xs text-slate-500 max-w-xs mt-1">
-                Be the first to publish file metadata under the "#{activeChannel.toLowerCase()}" category!
+                Publish a file from Share Content or announce a magnet link under "#{activeChannel.toLowerCase()}".
               </p>
             </div>
           ) : (
-            results.map((file, idx) => (
-              <div key={`${file.hash}-${idx}`} className="grid grid-cols-12 gap-4 p-4 glass-card rounded-xl items-center group">
-                <div className="col-span-6 flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-lg bg-blue-600/10 text-blue-400 flex items-center justify-center border border-blue-500/20 shrink-0">
-                    <FileIcon size={18} />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h3
-                        className="text-sm font-semibold text-slate-200 group-hover:text-blue-400 transition-colors truncate max-w-lg"
-                        title={file.name}
-                      >
-                        {file.name}
-                      </h3>
-                      {file.is_trusted && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[9px] font-bold uppercase shrink-0">
-                          <ShieldCheck size={10} /> WoT Verified
+            results.map((file, idx) => {
+              const isMagnet = file.hash.startsWith("magnet:?");
+              return (
+                <div
+                  key={`${file.hash}-${idx}`}
+                  className="grid grid-cols-12 gap-4 p-4 glass-card rounded-xl items-center group"
+                >
+                  <div className="col-span-6 flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-lg bg-blue-600/10 text-blue-400 flex items-center justify-center border border-blue-500/20 shrink-0">
+                      <FileIcon size={18} />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h3
+                          className="text-sm font-semibold text-slate-200 group-hover:text-blue-400 transition-colors truncate max-w-lg"
+                          title={file.name}
+                        >
+                          {file.name}
+                        </h3>
+                        {file.is_trusted && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[9px] font-bold uppercase shrink-0">
+                            <ShieldCheck size={10} /> WoT Verified
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3 text-xs text-slate-500 mt-1.5 flex-wrap">
+                        <span className="bg-slate-900/50 px-2 py-0.5 rounded-md border border-slate-800 text-[10px] uppercase font-bold text-slate-400">
+                          {file.author_alias || file.pubkey}
                         </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-3 text-xs text-slate-500 mt-1.5 flex-wrap">
-                      <span className="bg-slate-900/50 px-2 py-0.5 rounded-md border border-slate-800 text-[10px] uppercase font-bold text-slate-400">
-                        {file.channel}
-                      </span>
-                      <span className="flex items-center gap-1 text-amber-400 font-semibold">
-                        <Star size={12} className="fill-amber-400" /> {file.rating}
-                      </span>
-                      <span className="flex items-center gap-1">
-                        <MessageSquare size={12} /> {file.comments} reviews
-                      </span>
-                      <span className="text-[10px] text-slate-600 font-mono truncate max-w-[140px]" title={file.hash}>
-                        {file.hash}
-                      </span>
+                        <span className="text-[10px] text-slate-500 font-mono truncate max-w-[180px]" title={file.hash}>
+                          {file.hash}
+                        </span>
+                      </div>
                     </div>
                   </div>
+                  <div className="col-span-2 text-right text-sm font-medium text-slate-300 font-mono">
+                    {file.size > 0 ? formatBytes(file.size) : "Swarm"}
+                  </div>
+                  <div className="col-span-2 text-right text-xs">
+                    <span
+                      className={`px-2 py-1 rounded-lg border font-semibold ${
+                        isMagnet
+                          ? "bg-amber-500/10 text-amber-400 border-amber-500/20"
+                          : "bg-blue-500/10 text-blue-400 border-blue-500/20"
+                      }`}
+                    >
+                      {isMagnet ? "BitTorrent" : "Iroh Blob"}
+                    </span>
+                  </div>
+                  <div className="col-span-2 text-right flex items-center justify-end gap-1.5">
+                    {!file.is_trusted && file.pubkey_hex && (
+                      <button
+                        onClick={() => handleBlockAuthor(file)}
+                        title="Block publisher in Web of Trust"
+                        className="p-2 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer"
+                      >
+                        <ShieldX size={15} />
+                      </button>
+                    )}
+                    <button
+                      onClick={() => handleDownload(file)}
+                      className="px-3.5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold transition-all cursor-pointer glow-blue flex items-center gap-1.5"
+                    >
+                      <Download size={13} />
+                      Download
+                    </button>
+                  </div>
                 </div>
-                <div className="col-span-2 text-right text-sm font-medium text-slate-300">{file.size}</div>
-                <div className="col-span-2 text-right text-sm">
-                  <span className="inline-flex items-center gap-1.5 text-emerald-400 font-semibold bg-emerald-500/5 px-2 py-1 rounded-lg border border-emerald-500/10">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                    {file.seeders} peers
-                  </span>
-                </div>
-                <div className="col-span-2 text-right">
-                  <button
-                    onClick={() => handleDownload(file.hash, file.name)}
-                    className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-semibold transition-all cursor-pointer glow-blue"
-                  >
-                    Download
-                  </button>
-                </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

@@ -1,10 +1,12 @@
-use std::path::PathBuf;
-use librqbit::{
-    Api, Session, AddTorrent, AddTorrentOptions,
-    api::{TorrentDetailsResponse, ApiTorrentListOpts, TorrentIdOrHash},
-};
 use bytes::Bytes;
+use librqbit::{
+    api::{ApiTorrentListOpts, TorrentDetailsResponse, TorrentIdOrHash},
+    AddTorrent, AddTorrentOptions, Api, ListenerMode, ListenerOptions, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStatsState,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NormalizedTorrent {
@@ -23,9 +25,67 @@ pub struct NormalizedTorrent {
     pub seeds: usize,
     pub peers: usize,
     pub status: String,
+    pub error: Option<String>,
     pub ratio: f64,
-    pub protocol: String, // "BitTorrent"
+    pub protocol: String,
     pub output_folder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaFile {
+    pub file_index: usize,
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub downloaded_bytes: u64,
+    pub included: bool,
+    pub is_video: bool,
+    pub is_audio: bool,
+    pub is_subtitle: bool,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentPeerInfo {
+    pub address: String,
+    pub state: String,
+    pub client_name: String,
+    pub conn_kind: String,
+    pub fetched_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub pieces: u32,
+    pub errors: u32,
+}
+
+/// Normalize a magnet URI or bare 40-char hex / 32-char base32 infohash into a valid magnet URI.
+pub fn normalize_magnet_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Magnet link or infohash cannot be empty".into());
+    }
+    if trimmed.starts_with("magnet:?") {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.len() == 40 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(format!("magnet:?xt=urn:btih:{}", trimmed.to_lowercase()));
+    }
+    if trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Ok(format!("magnet:?xt=urn:btih:{}", trimmed.to_uppercase()));
+    }
+    Err("Invalid magnet URI or BitTorrent infohash".into())
+}
+
+pub fn format_speed_kb(kb_per_sec: f64) -> String {
+    if kb_per_sec >= 1024.0 {
+        format!("{:.1} MB/s", kb_per_sec / 1024.0)
+    } else if kb_per_sec >= 1.0 {
+        format!("{:.0} KB/s", kb_per_sec)
+    } else {
+        "0 KB/s".to_string()
+    }
 }
 
 #[derive(Clone)]
@@ -35,49 +95,124 @@ pub struct TorrentEngine {
 }
 
 impl TorrentEngine {
-    pub async fn new(download_dir: PathBuf) -> anyhow::Result<Self> {
+    pub async fn new(download_dir: PathBuf, session_dir: PathBuf) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&download_dir)?;
-        let session = Session::new(download_dir.clone()).await?;
+        std::fs::create_dir_all(&session_dir)?;
+
+        let primary_opts = SessionOptions {
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(session_dir.clone()),
+            }),
+            fastresume: true,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpAndUtp,
+                enable_upnp_port_forwarding: true,
+                ..Default::default()
+            }),
+            client_name_and_version: Some("Aeon/0.1.0".to_string()),
+            ..Default::default()
+        };
+
+        let session = match Session::new_with_opts(download_dir.clone(), primary_opts).await {
+            Ok(s) => s,
+            Err(_) => {
+                // Fallback to IPv4-only TCP listener if dual-stack / uTP bind fails on host
+                let fallback_opts = SessionOptions {
+                    persistence: Some(SessionPersistenceConfig::Json {
+                        folder: Some(session_dir.clone()),
+                    }),
+                    fastresume: true,
+                    listen: Some(ListenerOptions {
+                        mode: ListenerMode::TcpOnly,
+                        ipv4_only: true,
+                        enable_upnp_port_forwarding: false,
+                        ..Default::default()
+                    }),
+                    ipv4_only: true,
+                    client_name_and_version: Some("Aeon/0.1.0".to_string()),
+                    ..Default::default()
+                };
+                match Session::new_with_opts(download_dir.clone(), fallback_opts).await {
+                    Ok(s) => s,
+                    Err(_) => Session::new(download_dir.clone()).await?,
+                }
+            }
+        };
+
         let api = Api::new(session, None);
         Ok(Self { api, download_dir })
     }
 
-    pub async fn add_magnet(&self, magnet: &str, output_folder: Option<String>) -> anyhow::Result<String> {
+    pub async fn add_magnet(
+        &self,
+        magnet: &str,
+        output_folder: Option<String>,
+    ) -> anyhow::Result<String> {
+        let normalized = normalize_magnet_input(magnet).map_err(|e| anyhow::anyhow!(e))?;
         let opts = AddTorrentOptions {
             overwrite: true,
             output_folder,
             ..Default::default()
         };
-        let res = self.api.api_add_torrent(AddTorrent::from_url(magnet), Some(opts)).await
+        let res = self
+            .api
+            .api_add_torrent(AddTorrent::from_url(&normalized), Some(opts))
+            .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
-        
-        let id_str = res.id.map(|i| i.to_string()).unwrap_or_else(|| "0".to_string());
+
+        let id_str = res
+            .id
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "0".to_string());
         Ok(id_str)
     }
 
-    pub async fn add_torrent_bytes(&self, bytes: Vec<u8>, output_folder: Option<String>) -> anyhow::Result<String> {
+    pub async fn add_torrent_bytes(
+        &self,
+        bytes: Vec<u8>,
+        output_folder: Option<String>,
+    ) -> anyhow::Result<String> {
         let opts = AddTorrentOptions {
             overwrite: true,
             output_folder,
             ..Default::default()
         };
-        let res = self.api.api_add_torrent(AddTorrent::TorrentFileBytes(Bytes::from(bytes)), Some(opts)).await
+        let res = self
+            .api
+            .api_add_torrent(AddTorrent::TorrentFileBytes(Bytes::from(bytes)), Some(opts))
+            .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
-        
-        let id_str = res.id.map(|i| i.to_string()).unwrap_or_else(|| "0".to_string());
+
+        let id_str = res
+            .id
+            .map(|i| i.to_string())
+            .unwrap_or_else(|| "0".to_string());
         Ok(id_str)
+    }
+
+    pub async fn add_torrent_file_path(
+        &self,
+        path: &Path,
+        output_folder: Option<String>,
+    ) -> anyhow::Result<String> {
+        let bytes = tokio::fs::read(path).await?;
+        self.add_torrent_bytes(bytes, output_folder).await
     }
 
     pub async fn pause(&self, id_or_hash: &str) -> anyhow::Result<()> {
         let id = TorrentIdOrHash::parse(id_or_hash)?;
-        self.api.api_torrent_action_pause(id).await
+        self.api
+            .api_torrent_action_pause(id)
+            .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         Ok(())
     }
 
     pub async fn resume(&self, id_or_hash: &str) -> anyhow::Result<()> {
         let id = TorrentIdOrHash::parse(id_or_hash)?;
-        self.api.api_torrent_action_start(id).await
+        self.api
+            .api_torrent_action_start(id)
+            .await
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         Ok(())
     }
@@ -85,17 +220,37 @@ impl TorrentEngine {
     pub async fn delete(&self, id_or_hash: &str, delete_files: bool) -> anyhow::Result<()> {
         let id = TorrentIdOrHash::parse(id_or_hash)?;
         if delete_files {
-            self.api.api_torrent_action_delete(id).await
+            self.api
+                .api_torrent_action_delete(id)
+                .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
         } else {
-            self.api.api_torrent_action_forget(id).await
+            self.api
+                .api_torrent_action_forget(id)
+                .await
                 .map_err(|e| anyhow::anyhow!("{}", e))?;
         }
         Ok(())
     }
 
+    pub async fn update_only_files(
+        &self,
+        id_or_hash: &str,
+        file_indices: Vec<usize>,
+    ) -> anyhow::Result<()> {
+        let id = TorrentIdOrHash::parse(id_or_hash)?;
+        let set: HashSet<usize> = file_indices.into_iter().collect();
+        self.api
+            .api_torrent_action_update_only_files(id, &set)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+        Ok(())
+    }
+
     pub fn list_torrents(&self) -> Vec<NormalizedTorrent> {
-        let list = self.api.api_torrent_list_ext(ApiTorrentListOpts { with_stats: true });
+        let list = self
+            .api
+            .api_torrent_list_ext(ApiTorrentListOpts { with_stats: true });
         let default_folder = self.download_dir.to_string_lossy().to_string();
 
         list.torrents
@@ -103,13 +258,15 @@ impl TorrentEngine {
             .map(|t| {
                 let id = t.id.unwrap_or(0);
                 let info_hash = t.info_hash;
-                let name = t.name.unwrap_or_else(|| "Torrent Metadata Fetching...".to_string());
+                let name = t
+                    .name
+                    .unwrap_or_else(|| "Fetching Torrent Metadata...".to_string());
                 let output_folder = if t.output_folder.is_empty() {
                     default_folder.clone()
                 } else {
                     t.output_folder
                 };
-                
+
                 let mut progress = 0.0;
                 let mut total_bytes = 0;
                 let mut downloaded_bytes = 0;
@@ -122,54 +279,54 @@ impl TorrentEngine {
                 let mut seeds = 0;
                 let mut peers = 0;
                 let mut status = "Downloading".to_string();
+                let mut error = None;
                 let mut ratio = 0.0;
 
                 if let Some(stats) = t.stats {
                     total_bytes = stats.total_bytes;
                     downloaded_bytes = stats.progress_bytes;
                     uploaded_bytes = stats.uploaded_bytes;
-                    
+                    error = stats.error;
+
                     if total_bytes > 0 {
-                        progress = (downloaded_bytes as f64 / total_bytes as f64) * 100.0;
+                        progress = ((downloaded_bytes as f64 / total_bytes as f64) * 100.0).min(100.0);
                     }
                     if downloaded_bytes > 0 {
                         ratio = uploaded_bytes as f64 / downloaded_bytes as f64;
                     }
 
-                    let state_str = format!("{:?}", stats.state).to_lowercase();
-                    if state_str.contains("pause") {
-                        status = "Paused".to_string();
-                    } else if state_str.contains("err") {
-                        status = "Error".to_string();
-                    } else if stats.finished {
-                        status = "Seeding".to_string();
-                        progress = 100.0;
-                    } else if state_str.contains("init") {
-                        status = "Initializing".to_string();
-                    } else {
-                        status = "Downloading".to_string();
-                    }
+                    status = match stats.state {
+                        TorrentStatsState::Paused => "Paused".to_string(),
+                        TorrentStatsState::Error => "Error".to_string(),
+                        TorrentStatsState::Initializing { paused } => {
+                            if paused {
+                                "Paused".to_string()
+                            } else {
+                                "Initializing".to_string()
+                            }
+                        }
+                        TorrentStatsState::Live => {
+                            if stats.finished {
+                                progress = 100.0;
+                                "Seeding".to_string()
+                            } else {
+                                "Downloading".to_string()
+                            }
+                        }
+                    };
 
                     if let Some(live) = stats.live {
-                        let ds_kb = live.download_speed.mbps * 125.0; // convert Mbps to KB/s
+                        let ds_kb = live.download_speed.mbps * 125.0;
                         down_speed_bytes = (live.download_speed.mbps * 125_000.0) as u64;
-                        if ds_kb > 1024.0 {
-                            down_speed = format!("{:.1} MB/s", ds_kb / 1024.0);
-                        } else {
-                            down_speed = format!("{:.0} KB/s", ds_kb);
-                        }
+                        down_speed = format_speed_kb(ds_kb);
 
                         let us_kb = live.upload_speed.mbps * 125.0;
                         up_speed_bytes = (live.upload_speed.mbps * 125_000.0) as u64;
-                        if us_kb > 1024.0 {
-                            up_speed = format!("{:.1} MB/s", us_kb / 1024.0);
-                        } else {
-                            up_speed = format!("{:.0} KB/s", us_kb);
-                        }
+                        up_speed = format_speed_kb(us_kb);
 
-                        peers = live.snapshot.peer_stats.live;
-                        seeds = live.snapshot.peer_stats.live + live.snapshot.peer_stats.connecting;
-                        
+                        peers = live.snapshot.peer_stats.live as usize;
+                        seeds = live.snapshot.peer_stats.seen as usize;
+
                         if let Some(time_left) = live.time_remaining {
                             eta = time_left.to_string();
                         }
@@ -189,9 +346,10 @@ impl TorrentEngine {
                     down_speed_bytes,
                     up_speed_bytes,
                     eta,
-                    seeds: seeds as usize,
-                    peers: peers as usize,
+                    seeds,
+                    peers,
                     status,
+                    error,
                     ratio,
                     protocol: "BitTorrent".to_string(),
                     output_folder,
@@ -205,11 +363,49 @@ impl TorrentEngine {
         self.api.api_torrent_details(id).ok()
     }
 
-    pub fn get_media_files(&self, id_or_hash: &str) -> Vec<MediaFile> {
-        let details = match self.get_details(id_or_hash) {
-            Some(d) => d,
-            None => return Vec::new(),
+    pub fn get_peer_stats(&self, id_or_hash: &str) -> Vec<TorrentPeerInfo> {
+        let Ok(id) = TorrentIdOrHash::parse(id_or_hash) else {
+            return Vec::new();
         };
+        let Ok(snapshot) = self.api.api_peer_stats(id, Default::default()) else {
+            return Vec::new();
+        };
+
+        let mut peers: Vec<TorrentPeerInfo> = snapshot
+            .peers
+            .into_iter()
+            .map(|(address, p)| TorrentPeerInfo {
+                address,
+                state: p.state.to_string(),
+                client_name: p.client_name.unwrap_or_else(|| "BitTorrent Peer".to_string()),
+                conn_kind: p
+                    .conn_kind
+                    .map(|k| format!("{:?}", k).to_uppercase())
+                    .unwrap_or_else(|| "TCP".to_string()),
+                fetched_bytes: p.counters.fetched_bytes,
+                uploaded_bytes: p.counters.uploaded_bytes,
+                pieces: p.counters.downloaded_and_checked_pieces,
+                errors: p.counters.errors,
+            })
+            .collect();
+
+        peers.sort_by(|a, b| b.fetched_bytes.cmp(&a.fetched_bytes));
+        peers
+    }
+
+    pub fn get_media_files(&self, id_or_hash: &str) -> Vec<MediaFile> {
+        let Ok(id) = TorrentIdOrHash::parse(id_or_hash) else {
+            return Vec::new();
+        };
+        let details = match self.api.api_torrent_details(id) {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        };
+        let file_progress = self
+            .api
+            .api_stats_v1(id)
+            .map(|s| s.file_progress)
+            .unwrap_or_default();
 
         let base_dir = if !details.output_folder.is_empty() {
             PathBuf::from(&details.output_folder)
@@ -237,26 +433,32 @@ impl TorrentEngine {
 
                 let name = file.name;
                 let lower = name.to_lowercase();
-                
-                let is_video = lower.ends_with(".mp4") || lower.ends_with(".mkv") || lower.ends_with(".webm") || lower.ends_with(".avi") || lower.ends_with(".mov");
-                let is_audio = lower.ends_with(".mp3") || lower.ends_with(".flac") || lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".m4a");
-                let is_subtitle = lower.ends_with(".srt") || lower.ends_with(".vtt") || lower.ends_with(".sub");
 
-                let mime_type = if is_video {
-                    if lower.ends_with(".webm") { "video/webm".to_string() } else { "video/mp4".to_string() }
-                } else if is_audio {
-                    if lower.ends_with(".mp3") { "audio/mp3".to_string() } else { "audio/ogg".to_string() }
-                } else if is_subtitle {
-                    "text/vtt".to_string()
-                } else {
-                    "application/octet-stream".to_string()
-                };
+                let is_video = lower.ends_with(".mp4")
+                    || lower.ends_with(".mkv")
+                    || lower.ends_with(".webm")
+                    || lower.ends_with(".avi")
+                    || lower.ends_with(".mov")
+                    || lower.ends_with(".m4v");
+                let is_audio = lower.ends_with(".mp3")
+                    || lower.ends_with(".flac")
+                    || lower.ends_with(".wav")
+                    || lower.ends_with(".ogg")
+                    || lower.ends_with(".m4a")
+                    || lower.ends_with(".aac")
+                    || lower.ends_with(".opus");
+                let is_subtitle = lower.ends_with(".srt") || lower.ends_with(".vtt");
+
+                let mime_type = mime_for_filename(&lower).to_string();
+                let downloaded_bytes = file_progress.get(idx).copied().unwrap_or(0);
 
                 MediaFile {
                     file_index: idx,
                     name,
                     path: full_path.to_string_lossy().to_string(),
                     size: file.length,
+                    downloaded_bytes,
+                    included: file.included,
                     is_video,
                     is_audio,
                     is_subtitle,
@@ -267,14 +469,47 @@ impl TorrentEngine {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MediaFile {
-    pub file_index: usize,
-    pub name: String,
-    pub path: String,
-    pub size: u64,
-    pub is_video: bool,
-    pub is_audio: bool,
-    pub is_subtitle: bool,
-    pub mime_type: String,
+pub fn mime_for_filename(lower: &str) -> &'static str {
+    if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+        "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
+    } else if lower.ends_with(".mkv") {
+        "video/x-matroska"
+    } else if lower.ends_with(".mov") {
+        "video/quicktime"
+    } else if lower.ends_with(".avi") {
+        "video/x-msvideo"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".flac") {
+        "audio/flac"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".ogg") || lower.ends_with(".opus") {
+        "audio/ogg"
+    } else if lower.ends_with(".m4a") || lower.ends_with(".aac") {
+        "audio/mp4"
+    } else if lower.ends_with(".vtt") || lower.ends_with(".srt") {
+        "text/vtt; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_magnet_input() {
+        let valid_hash = "2d8144b7880597b6e6d3dfd63a9a9efae3f533d3";
+        assert_eq!(
+            normalize_magnet_input(valid_hash).unwrap(),
+            format!("magnet:?xt=urn:btih:{}", valid_hash)
+        );
+        assert!(normalize_magnet_input("magnet:?xt=urn:btih:abc").is_ok());
+        assert!(normalize_magnet_input("not-a-magnet").is_err());
+        assert!(normalize_magnet_input("").is_err());
+    }
 }

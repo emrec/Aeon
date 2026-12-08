@@ -1,187 +1,204 @@
 import { useState, useEffect } from "react";
-import { Shield, ShieldAlert, ShieldCheck, UserPlus, Trash2, X, AlertTriangle, ShieldX } from "lucide-react";
+import { Shield, ShieldAlert, ShieldCheck, UserPlus, Trash2, X, AlertTriangle, ShieldX, Copy, Check, KeyRound } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { NetworkStatus, ToastKind, TrustData, TrustNode } from "../types";
 
-interface Node {
-  pubkey: string;
-  alias: string;
-  type: string;
-  added: string;
-  reason?: string;
+interface TrustManagerProps {
+  networkStatus: NetworkStatus | null;
+  onNotify: (kind: ToastKind, text: string) => void;
 }
 
-interface TrustDataResponse {
-  trusted_nodes: Node[];
-  blocked_nodes: Node[];
-  auto_filtered_count: number;
-}
-
-export function TrustManager() {
-  const [trustedNodes, setTrustedNodes] = useState<Node[]>([
-    { pubkey: "z3xk...92jf", alias: "IrohFoundation", type: "bootstrap", added: "Built-in" },
-    { pubkey: "x9as...11pz", alias: "LinuxISOs", type: "curated", added: "Built-in" },
-    { pubkey: "b88x...m39a", alias: "Alice", type: "friend", added: "Built-in" },
-  ]);
-
-  const [blockedNodes, setBlockedNodes] = useState<Node[]>([
-    { pubkey: "sp9x...k22p", alias: "SpamBot_99", type: "blocked", added: "Built-in", reason: "Flooding index with empty files" },
-    { pubkey: "ad12...88zz", alias: "AdNetwork_Direct", type: "blocked", added: "Built-in", reason: "Spamming commercial links in Software channel" },
-    { pubkey: "fake...u77x", alias: "FakeUbuntuSeed", type: "blocked", added: "Built-in", reason: "Providing corrupt payload for ISO downloads" },
-  ]);
-
-  const [autoFilteredCount, setAutoFilteredCount] = useState(11);
+export function TrustManager({ networkStatus, onNotify }: TrustManagerProps) {
+  const [trustedNodes, setTrustedNodes] = useState<TrustNode[]>([]);
+  const [blockedNodes, setBlockedNodes] = useState<TrustNode[]>([]);
   const [showAddForm, setShowAddForm] = useState(false);
   const [newAlias, setNewAlias] = useState("");
   const [newPubkey, setNewPubkey] = useState("");
   const [newType, setNewType] = useState("friend");
+  const [formError, setFormError] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<"npub" | "iroh" | null>(null);
 
-  const applyTrustData = (data: TrustDataResponse) => {
+  const applyTrustData = (data: TrustData) => {
     setTrustedNodes(data.trusted_nodes);
     setBlockedNodes(data.blocked_nodes);
-    setAutoFilteredCount(data.auto_filtered_count);
   };
 
   useEffect(() => {
-    invoke<TrustDataResponse>("get_trust_data")
+    invoke<TrustData>("get_trust_data")
       .then(applyTrustData)
-      .catch(console.error);
+      .catch((err) => console.error("Failed to load trust store:", err));
   }, []);
 
-  const totalBlockedCount = blockedNodes.length + autoFilteredCount;
+  const handleCopyOwnKey = (kind: "npub" | "iroh", value: string) => {
+    navigator.clipboard.writeText(value);
+    setCopiedKey(kind);
+    onNotify("info", kind === "npub" ? "Your Nostr npub copied" : "Your Iroh Endpoint ID copied");
+    setTimeout(() => setCopiedKey(null), 2000);
+  };
 
   const handleAddNodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAlias.trim() || !newPubkey.trim()) return;
+    setFormError(null);
 
     try {
-      const updated = await invoke<TrustDataResponse>("add_trust_node", {
+      const updated = await invoke<TrustData>("add_trust_node", {
         alias: newAlias.trim(),
         pubkey: newPubkey.trim(),
         nodeType: newType,
       });
       applyTrustData(updated);
-    } catch {
-      setTrustedNodes([
-        ...trustedNodes,
-        {
-          pubkey: newPubkey.trim(),
-          alias: newAlias.trim(),
-          type: newType,
-          added: "Just now",
-        },
-      ]);
+      onNotify("success", `Added "${newAlias.trim()}" to Web of Trust`);
+      setNewAlias("");
+      setNewPubkey("");
+      setNewType("friend");
+      setShowAddForm(false);
+    } catch (err: unknown) {
+      setFormError(err instanceof Error ? err.message : String(err));
     }
-
-    setNewAlias("");
-    setNewPubkey("");
-    setNewType("friend");
-    setShowAddForm(false);
   };
 
-  const handleRemoveNode = async (pubkey: string) => {
+  const handleRemoveNode = async (node: TrustNode) => {
     try {
-      const updated = await invoke<TrustDataResponse>("remove_trust_node", { pubkey });
+      const updated = await invoke<TrustData>("remove_trust_node", { pubkey: node.pubkey });
       applyTrustData(updated);
-    } catch {
-      setTrustedNodes(trustedNodes.filter((n) => n.pubkey !== pubkey));
+      onNotify("info", `Removed "${node.alias}" from trusted nodes`);
+    } catch (err) {
+      onNotify("error", `Failed to remove node: ${err}`);
     }
   };
 
-  const handleBlockNode = async (node: Node) => {
+  const handleBlockNode = async (node: TrustNode) => {
     try {
-      const updated = await invoke<TrustDataResponse>("block_trust_node", {
+      const updated = await invoke<TrustData>("block_trust_node", {
         pubkey: node.pubkey,
         alias: node.alias,
         reason: "Manually blocked by user",
       });
       applyTrustData(updated);
-    } catch {
-      setTrustedNodes(trustedNodes.filter((n) => n.pubkey !== node.pubkey));
-      setBlockedNodes([
-        ...blockedNodes,
-        {
-          ...node,
-          type: "blocked",
-          added: "Just now",
-          reason: "Manually blocked by user",
-        },
-      ]);
+      onNotify("info", `Blocked "${node.alias}"`);
+    } catch (err) {
+      onNotify("error", `Failed to block node: ${err}`);
     }
   };
 
-  const handleUnblockNode = async (node: Node) => {
+  const handleUnblockNode = async (node: TrustNode) => {
     try {
-      const updated = await invoke<TrustDataResponse>("unblock_trust_node", {
+      const updated = await invoke<TrustData>("unblock_trust_node", {
         pubkey: node.pubkey,
       });
       applyTrustData(updated);
-    } catch {
-      setBlockedNodes(blockedNodes.filter((n) => n.pubkey !== node.pubkey));
-      setTrustedNodes([
-        ...trustedNodes,
-        {
-          pubkey: node.pubkey,
-          alias: node.alias,
-          type: "friend",
-          added: "Just now",
-        },
-      ]);
+      onNotify("success", `Unblocked "${node.alias}"`);
+    } catch (err) {
+      onNotify("error", `Failed to unblock node: ${err}`);
     }
   };
 
   return (
-    <div className="p-8 h-full flex flex-col relative animate-fade-in">
-      <div className="mb-8 flex justify-between items-center z-10">
+    <div className="p-8 h-full flex flex-col relative">
+      <div className="mb-6 flex justify-between items-center z-10">
         <div>
           <h2 className="text-3xl font-extrabold tracking-tight text-white">Web of Trust</h2>
           <p className="text-[#94a3b8] mt-1 text-sm">
-            Manage persistent nodes whose ratings, Nostr events, and comments you trust
+            Cryptographic pubkey allowlist & blocklist applied to all Nostr NIP-94 feeds and signed reviews
           </p>
         </div>
         <button
-          onClick={() => setShowAddForm(true)}
+          onClick={() => {
+            setFormError(null);
+            setShowAddForm(true);
+          }}
           className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-xl transition-all flex items-center gap-2 cursor-pointer glow-blue"
         >
           <UserPlus size={18} /> Add Node
         </button>
       </div>
 
+      {/* Own Cryptographic Identity Card */}
+      {networkStatus && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6 z-10">
+          <div className="glass-panel p-4 rounded-2xl border border-slate-800/80 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-purple-400 flex items-center gap-1.5">
+                <KeyRound size={12} /> Your Nostr Identity (npub)
+              </span>
+              <p className="text-xs font-mono text-slate-300 truncate mt-1" title={networkStatus.nostr_npub}>
+                {networkStatus.nostr_npub}
+              </p>
+            </div>
+            <button
+              onClick={() => handleCopyOwnKey("npub", networkStatus.nostr_npub)}
+              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              {copiedKey === "npub" ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+              Copy
+            </button>
+          </div>
+
+          <div className="glass-panel p-4 rounded-2xl border border-slate-800/80 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-blue-400 flex items-center gap-1.5">
+                <Shield size={12} /> Your Iroh Endpoint ID
+              </span>
+              <p className="text-xs font-mono text-slate-300 truncate mt-1" title={networkStatus.iroh_node_id}>
+                {networkStatus.iroh_node_id}
+              </p>
+            </div>
+            <button
+              onClick={() => handleCopyOwnKey("iroh", networkStatus.iroh_node_id)}
+              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
+            >
+              {copiedKey === "iroh" ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+              Copy
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Stats row */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8 z-10">
-        <div className="glass-card p-6 rounded-2xl border border-slate-800/60 flex items-start gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-6 z-10">
+        <div className="glass-card p-5 rounded-2xl border border-slate-800/60 flex items-start gap-4">
           <div className="p-3 bg-blue-600/10 text-blue-400 rounded-xl border border-blue-500/20">
-            <ShieldCheck size={24} />
+            <ShieldCheck size={22} />
           </div>
           <div>
             <h3 className="font-bold text-slate-200 text-lg">{trustedNodes.length} Trusted</h3>
-            <p className="text-xs text-[#94a3b8] mt-1">Persisted in local Web of Trust store</p>
+            <p className="text-xs text-[#94a3b8] mt-1">Verified npub / hex keys in local store</p>
           </div>
         </div>
 
-        <div className="glass-card p-6 rounded-2xl border border-slate-800/60 flex items-start gap-4">
+        <div className="glass-card p-5 rounded-2xl border border-slate-800/60 flex items-start gap-4">
           <div className="p-3 bg-red-600/10 text-red-400 rounded-xl border border-red-500/20">
-            <ShieldAlert size={24} />
+            <ShieldAlert size={22} />
           </div>
           <div>
-            <h3 className="font-bold text-slate-200 text-lg">{totalBlockedCount} Blocked</h3>
-            <p className="text-xs text-[#94a3b8] mt-1">Spammers hidden from Nostr search</p>
+            <h3 className="font-bold text-slate-200 text-lg">{blockedNodes.length} Blocked</h3>
+            <p className="text-xs text-[#94a3b8] mt-1">Filtered out from Nostr search & feeds</p>
           </div>
         </div>
 
-        <div className="bg-gradient-to-br from-blue-600 to-indigo-700 p-6 rounded-2xl text-white shadow-lg shadow-indigo-600/15 border border-indigo-500/30 glow-blue">
-          <h3 className="font-bold text-lg flex items-center gap-2">
-            <Shield size={20} /> Network Health
+        <div className="bg-gradient-to-br from-blue-600 to-indigo-700 p-5 rounded-2xl text-white shadow-lg shadow-indigo-600/15 border border-indigo-500/30 glow-blue">
+          <h3 className="font-bold text-base flex items-center gap-2">
+            <Shield size={18} /> Relay Connectivity
           </h3>
-          <p className="text-xs text-blue-100 mt-2">
-            Your WoT filters are actively hiding 98% of known spam from your Nostr NIP-94 queries.
+          <p className="text-xs text-blue-100 mt-1.5">
+            {networkStatus
+              ? `${networkStatus.connected_relays} / ${networkStatus.total_relays} Nostr relays connected. Both npub1 and 64-char hex keys are normalized automatically.`
+              : "Add friends' Nostr npub keys so their uploads and reviews display the WoT Verified badge."}
           </p>
         </div>
       </div>
 
       {/* Add Node Modal Form */}
       {showAddForm && (
-        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="glass-card p-6 rounded-2xl w-full max-w-md border border-slate-800 shadow-2xl relative">
+        <div
+          onClick={() => setShowAddForm(false)}
+          className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="glass-card p-6 rounded-2xl w-full max-w-md border border-slate-800 shadow-2xl relative"
+          >
             <button
               onClick={() => setShowAddForm(false)}
               className="absolute top-4 right-4 p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-900/60 transition-colors cursor-pointer"
@@ -192,6 +209,11 @@ export function TrustManager() {
               <UserPlus size={20} className="text-blue-400" />
               Add Trusted Node
             </h3>
+            {formError && (
+              <div className="p-3 mb-4 text-xs text-red-400 bg-red-500/10 border border-red-500/20 rounded-xl">
+                {formError}
+              </div>
+            )}
             <form onSubmit={handleAddNodeSubmit} className="space-y-4">
               <div>
                 <label className="block text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">
@@ -200,7 +222,7 @@ export function TrustManager() {
                 <input
                   type="text"
                   required
-                  placeholder="e.g. Bob"
+                  placeholder="e.g. Alice"
                   value={newAlias}
                   onChange={(e) => setNewAlias(e.target.value)}
                   className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-4 py-3 text-sm text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
@@ -208,15 +230,15 @@ export function TrustManager() {
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">
-                  Node Public Key / ID
+                  Nostr npub / Hex Public Key
                 </label>
                 <input
                   type="text"
                   required
-                  placeholder="e.g. npub1... or hex pubkey"
+                  placeholder="npub1... or 64-char hex pubkey"
                   value={newPubkey}
                   onChange={(e) => setNewPubkey(e.target.value)}
-                  className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-4 py-3 text-sm text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
+                  className="w-full bg-slate-950/80 border border-slate-800 rounded-xl px-4 py-3 text-xs font-mono text-slate-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-blue-500/50"
                 />
               </div>
               <div>
@@ -255,8 +277,10 @@ export function TrustManager() {
             {trustedNodes.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center p-8">
                 <ShieldCheck className="h-10 w-10 text-slate-600 mb-2" />
-                <h4 className="text-sm font-semibold text-slate-400">No trusted nodes configured</h4>
-                <p className="text-xs text-slate-500 mt-1">Add nodes to start indexing verified documents.</p>
+                <h4 className="text-sm font-semibold text-slate-400">No trusted nodes added yet</h4>
+                <p className="text-xs text-slate-500 mt-1">
+                  Click "Add Node" and paste a friend's Nostr <span className="font-mono">npub1...</span> key.
+                </p>
               </div>
             ) : (
               trustedNodes.map((node) => (
@@ -270,15 +294,15 @@ export function TrustManager() {
                     </div>
                     <div className="min-w-0">
                       <h4 className="font-semibold text-slate-200 truncate">{node.alias}</h4>
-                      <p className="text-xs text-[#94a3b8] font-mono mt-0.5 truncate">{node.pubkey}</p>
+                      <p className="text-xs text-[#94a3b8] font-mono mt-0.5 truncate" title={node.pubkey}>
+                        {node.pubkey}
+                      </p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0">
                     <span
                       className={`px-2.5 py-0.5 text-[10px] uppercase tracking-wider font-bold rounded border ${
-                        node.type === "bootstrap"
-                          ? "bg-purple-500/5 text-purple-400 border-purple-500/10"
-                          : node.type === "curated"
+                        node.type === "curated"
                           ? "bg-blue-500/5 text-blue-400 border-blue-500/10"
                           : "bg-emerald-500/5 text-emerald-400 border-emerald-500/10"
                       }`}
@@ -288,14 +312,14 @@ export function TrustManager() {
                     <button
                       onClick={() => handleBlockNode(node)}
                       title="Block Node"
-                      className="p-2 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer opacity-0 group-hover:opacity-100"
+                      className="p-2 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer"
                     >
                       <ShieldX size={16} />
                     </button>
                     <button
-                      onClick={() => handleRemoveNode(node.pubkey)}
+                      onClick={() => handleRemoveNode(node)}
                       title="Remove"
-                      className="p-2 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer opacity-0 group-hover:opacity-100"
+                      className="p-2 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer"
                     >
                       <Trash2 size={16} />
                     </button>
@@ -315,42 +339,46 @@ export function TrustManager() {
             </h3>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            <div className="p-3 mb-2 rounded-xl bg-slate-900/60 border border-slate-800/80 text-[10px] text-slate-400 flex items-start gap-2.5 leading-normal">
+          <div className="flex-1 overflow-y-auto p-2 space-y-2">
+            <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800/80 text-[10px] text-slate-400 flex items-start gap-2.5 leading-normal">
               <AlertTriangle className="text-amber-500 shrink-0" size={14} />
               <p>
-                Nodes listed here are blocked because they flooded gossip swarms or shared malformed blobs. Their Nostr index events are automatically hidden.
+                Blocked public keys are automatically stripped from Discover search results, Nostr channel feeds, and transfer reviews.
               </p>
             </div>
 
-            {blockedNodes.map((node) => (
-              <div
-                key={node.pubkey}
-                className="p-3 bg-red-950/[0.05] border border-red-950/10 hover:border-red-950/20 rounded-xl transition-all flex flex-col gap-2 group"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="min-w-0">
-                    <h4 className="font-semibold text-slate-300 text-sm truncate">{node.alias}</h4>
-                    <p className="text-[10px] text-[#94a3b8] font-mono mt-0.5 truncate">{node.pubkey}</p>
-                  </div>
-                  <button
-                    onClick={() => handleUnblockNode(node)}
-                    className="px-2 py-1 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white rounded border border-slate-800 text-[10px] font-bold transition-all cursor-pointer shrink-0"
-                  >
-                    Unblock
-                  </button>
-                </div>
-                {node.reason && (
-                  <p className="text-[11px] text-red-300/70 bg-red-950/15 p-2 rounded-lg border border-red-950/10">
-                    <span className="font-bold text-red-300">Offense:</span> {node.reason}
-                  </p>
-                )}
+            {blockedNodes.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                No blocked public keys. You can block spam publishers directly from Discover or Trusted Nodes.
               </div>
-            ))}
-
-            <div className="p-3.5 border border-dashed border-slate-800/80 rounded-xl text-center text-xs text-slate-500 font-medium">
-              + {autoFilteredCount} auto-filtered bootstrap nodes (offline/inactive spam blacklist)
-            </div>
+            ) : (
+              blockedNodes.map((node) => (
+                <div
+                  key={node.pubkey}
+                  className="p-3 bg-red-950/[0.05] border border-red-950/10 hover:border-red-950/20 rounded-xl transition-all flex flex-col gap-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <h4 className="font-semibold text-slate-300 text-sm truncate">{node.alias}</h4>
+                      <p className="text-[10px] text-[#94a3b8] font-mono mt-0.5 truncate" title={node.pubkey}>
+                        {node.pubkey}
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => handleUnblockNode(node)}
+                      className="px-2 py-1 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white rounded border border-slate-800 text-[10px] font-bold transition-all cursor-pointer shrink-0"
+                    >
+                      Unblock
+                    </button>
+                  </div>
+                  {node.reason && (
+                    <p className="text-[11px] text-red-300/70 bg-red-950/15 p-2 rounded-lg border border-red-950/10">
+                      <span className="font-bold text-red-300">Reason:</span> {node.reason}
+                    </p>
+                  )}
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>

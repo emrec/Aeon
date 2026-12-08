@@ -1,13 +1,14 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import "./App.css";
 import { Search } from "./components/Search";
 import { Share } from "./components/Share";
 import { TrustManager } from "./components/TrustManager";
 import { TransfersView } from "./components/TransfersView";
-import { BottomInspector, TransferItem } from "./components/BottomInspector";
+import { BottomInspector } from "./components/BottomInspector";
 import { ChannelFeedView } from "./components/ChannelFeedView";
 import { AddTransferModal } from "./components/AddTransferModal";
-import { MediaPlayer, MediaStreamSource } from "./components/MediaPlayer";
+import { MediaPlayer } from "./components/MediaPlayer";
+import { ToastContainer } from "./components/ToastContainer";
 import {
   Search as SearchIcon,
   ShieldCheck,
@@ -23,17 +24,47 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { formatAggregateSpeed } from "./utils/format";
+import {
+  MediaFile,
+  MediaStreamSource,
+  NetworkStatus,
+  ToastKind,
+  ToastMessage,
+  TransferItem,
+} from "./types";
+
+const AUDIO_EXTENSIONS = [".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus"];
+
+function isAudioFilename(name: string): boolean {
+  const lower = name.toLowerCase();
+  return AUDIO_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
 
 function App() {
   const [activeView, setActiveView] = useState("transfers-all");
   const [transfers, setTransfers] = useState<TransferItem[]>([]);
+  const [networkStatus, setNetworkStatus] = useState<NetworkStatus | null>(null);
   const [selectedTransferId, setSelectedTransferId] = useState<string | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [activeMedia, setActiveMedia] = useState<MediaStreamSource | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastIdRef = useRef(1);
 
-  // Derive selectedTransfer from selectedTransferId so polling never resets intervals
+  const notify = useCallback((kind: ToastKind, text: string) => {
+    const id = toastIdRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4000);
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
   const selectedTransfer = useMemo(
     () => transfers.find((t) => t.id === selectedTransferId) || null,
     [transfers, selectedTransferId]
@@ -44,59 +75,79 @@ function App() {
       const data = await invoke<TransferItem[]>("get_all_transfers");
       setTransfers(data);
     } catch {
-      setTransfers((prev) => {
-        if (prev.length > 0) return prev;
-        return [
-          {
-            id: "1",
-            hash: "magnet:?xt=urn:btih:2d8144b7880597b6e6d3dfd63a9a9efae3f533d3",
-            name: "ubuntu-24.04-desktop-amd64.iso",
-            progress: 74.2,
-            size: 5046586368,
-            down_speed: "3.4 MB/s",
-            up_speed: "420 KB/s",
-            down_speed_bytes: 3565158,
-            up_speed_bytes: 430080,
-            eta: "4m 12s",
-            status: "Downloading",
-            seeds: 48,
-            peers: 19,
-            ratio: 0.35,
-            protocol: "BitTorrent",
-            is_torrent: true,
-            output_folder: "Downloads/Aeon",
-          },
-          {
-            id: "2",
-            hash: "blob:ae73b881ef129994cba81",
-            name: "decentralized_knowledge_base.tar.zst",
-            progress: 100.0,
-            size: 891289600,
-            down_speed: "0 KB/s",
-            up_speed: "1.1 MB/s",
-            down_speed_bytes: 0,
-            up_speed_bytes: 1153433,
-            eta: "-",
-            status: "Seeding",
-            seeds: 12,
-            peers: 5,
-            ratio: 2.4,
-            protocol: "Iroh",
-            is_torrent: false,
-            output_folder: "Downloads/Aeon",
-          },
-        ];
-      });
+      // Running outside Tauri WebView (e.g. plain browser Vite preview)
+    }
+  }, []);
+
+  const fetchNetworkStatus = useCallback(async () => {
+    try {
+      const status = await invoke<NetworkStatus>("get_network_status");
+      setNetworkStatus(status);
+    } catch {
+      // Plain browser preview fallback
     }
   }, []);
 
   useEffect(() => {
     fetchTransfers();
-    const interval = setInterval(fetchTransfers, 1500);
-    return () => clearInterval(interval);
-  }, [fetchTransfers]);
+    fetchNetworkStatus();
+    const transferTimer = setInterval(fetchTransfers, 1500);
+    const networkTimer = setInterval(fetchNetworkStatus, 5000);
+    return () => {
+      clearInterval(transferTimer);
+      clearInterval(networkTimer);
+    };
+  }, [fetchTransfers, fetchNetworkStatus]);
 
-  // Compute aggregate counts, live peers, and live speeds
+  // Native Tauri v2 OS file drag-and-drop listener (works reliably on Windows WebView2 / macOS / Linux)
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+
+    const setupNativeDrop = async () => {
+      try {
+        const fn = await getCurrentWebview().onDragDropEvent(async (event) => {
+          const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            setIsDraggingOver(true);
+          } else if (payload.type === "leave") {
+            setIsDraggingOver(false);
+          } else if (payload.type === "drop") {
+            setIsDraggingOver(false);
+            const torrentPaths = payload.paths.filter((p) => p.toLowerCase().endsWith(".torrent"));
+            if (torrentPaths.length === 0) {
+              notify("info", "Drop a .torrent file to start a BitTorrent download");
+              return;
+            }
+            for (const path of torrentPaths) {
+              try {
+                await invoke("add_torrent_from_path", { path, outputFolder: null });
+                notify("success", "Added dropped .torrent to download queue");
+                setActiveView("transfers-all");
+                fetchTransfers();
+              } catch (err) {
+                notify("error", `Failed to add .torrent: ${err}`);
+              }
+            }
+          }
+        });
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      } catch {
+        // Plain browser environment (non-Tauri)
+      }
+    };
+
+    setupNativeDrop();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [fetchTransfers, notify]);
+
   const stats = useMemo(() => {
     let downBytes = 0;
     let upBytes = 0;
@@ -121,20 +172,86 @@ function App() {
       paused: transfers.filter((t) => t.status.toLowerCase().includes("pause")).length,
       downSpeedFormatted: formatAggregateSpeed(downBytes),
       upSpeedFormatted: formatAggregateSpeed(upBytes),
-      peerCount: 14 + activePeers,
+      peerCount: activePeers,
     };
   }, [transfers]);
 
   const handlePickTorrent = async () => {
     try {
       await invoke("add_torrent_file", { outputFolder: null });
+      notify("success", ".torrent file added to queue");
+      setActiveView("transfers-all");
       fetchTransfers();
-    } catch (err) {
-      console.error(err);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "Selection cancelled") {
+        notify("error", `Failed to open .torrent: ${msg}`);
+      }
     }
   };
 
-  // Drag & Drop .torrent file support
+  // Resolve real HTTP streaming URL + WebVTT subtitles for BitTorrent or Iroh items
+  const handleStreamTransfer = useCallback(
+    async (item: TransferItem, explicitFile?: MediaFile) => {
+      let baseUrl = networkStatus?.stream_base_url;
+      if (!baseUrl) {
+        try {
+          const fresh = await invoke<NetworkStatus>("get_network_status");
+          setNetworkStatus(fresh);
+          baseUrl = fresh.stream_base_url;
+        } catch {
+          notify("error", "Streaming server is only available inside the Aeon desktop app");
+          return;
+        }
+      }
+
+      if (item.is_torrent) {
+        try {
+          const files = await invoke<MediaFile[]>("get_media_files", { id: item.id });
+          const target =
+            explicitFile ||
+            files.find((f) => f.is_video) ||
+            files.find((f) => f.is_audio) ||
+            files[0];
+
+          if (!target) {
+            notify("info", "Waiting for torrent metadata before streaming can begin");
+            return;
+          }
+
+          const subtitles = files
+            .filter((f) => f.is_subtitle)
+            .map((sub) => ({
+              label: sub.name,
+              src: `${baseUrl}/subtitle/torrent/${encodeURIComponent(item.id)}/${sub.file_index}`,
+            }));
+
+          setActiveMedia({
+            id: `${item.id}-${target.file_index}`,
+            title: target.name,
+            protocol: "BitTorrent",
+            url: `${baseUrl}/stream/torrent/${encodeURIComponent(item.id)}/${target.file_index}`,
+            isAudio: target.is_audio || isAudioFilename(target.name),
+            subtitles,
+          });
+        } catch (err) {
+          notify("error", `Could not initialize torrent stream: ${err}`);
+        }
+      } else {
+        setActiveMedia({
+          id: item.hash,
+          title: item.name,
+          protocol: "Iroh",
+          url: `${baseUrl}/stream/iroh/${encodeURIComponent(item.hash)}`,
+          isAudio: isAudioFilename(item.name),
+          subtitles: [],
+        });
+      }
+    },
+    [networkStatus, notify]
+  );
+
+  // Browser HTML5 drag-drop fallback (when running in plain Vite dev browser)
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
     if (!isDraggingOver) setIsDraggingOver(true);
@@ -157,10 +274,11 @@ function App() {
           const buf = await file.arrayBuffer();
           const bytes = Array.from(new Uint8Array(buf));
           await invoke("add_torrent_bytes_cmd", { bytes, outputFolder: null });
+          notify("success", `Added "${file.name}" to download queue`);
           setActiveView("transfers-all");
           fetchTransfers();
         } catch (err) {
-          console.error("Failed to import dropped .torrent file:", err);
+          notify("error", `Failed to import "${file.name}": ${err}`);
         }
       }
     }
@@ -173,6 +291,9 @@ function App() {
       onDrop={handleDrop}
       className="flex h-screen bg-[#090d16] text-[#f8fafc] overflow-hidden font-sans select-none relative"
     >
+      {/* Global Toasts */}
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+
       {/* Drag & Drop Overlay */}
       {isDraggingOver && (
         <div className="fixed inset-4 z-50 rounded-3xl bg-blue-950/80 border-2 border-dashed border-blue-400 backdrop-blur-md flex flex-col items-center justify-center pointer-events-none">
@@ -214,7 +335,7 @@ function App() {
 
         {/* Navigation Sections */}
         <div className="flex-1 overflow-y-auto px-3 space-y-5 pb-4">
-          {/* Transfer Swarm Status Filters (qBittorrent style) */}
+          {/* Transfer Swarm Status Filters */}
           <div>
             <div className="px-2 mb-1.5 text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
               Transfers & Swarms
@@ -371,13 +492,23 @@ function App() {
           </div>
         </div>
 
-        {/* Network & Live Speeds Bottom Panel */}
+        {/* Real Live Network & Speeds Bottom Panel */}
         <div className="p-3 border-t border-[#1e293b]/50 bg-slate-950/40">
           <div className="glass-panel p-3 rounded-xl border border-slate-850 flex flex-col gap-2">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                <span className="text-[11px] font-semibold text-slate-200">Decentralized Mesh</span>
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    networkStatus && networkStatus.connected_relays > 0
+                      ? "bg-emerald-500 animate-pulse"
+                      : "bg-amber-500"
+                  }`}
+                />
+                <span className="text-[11px] font-semibold text-slate-200">
+                  {networkStatus
+                    ? `${networkStatus.connected_relays}/${networkStatus.total_relays} Relays`
+                    : "Local Preview"}
+                </span>
               </div>
               <span className="text-[10px] text-slate-400 font-mono">{stats.peerCount} peers</span>
             </div>
@@ -415,10 +546,10 @@ function App() {
 
           <div className="flex items-center gap-4 text-xs text-slate-400">
             <div className="flex items-center gap-2 px-3 py-1 bg-slate-950/60 rounded-lg border border-slate-800">
-              <span className="text-[11px] text-slate-500 font-bold uppercase">Protocols:</span>
-              <span className="text-amber-400 font-semibold text-[11px]">BitTorrent v1/v2</span>
+              <span className="text-[11px] text-slate-500 font-bold uppercase">Stack:</span>
+              <span className="text-amber-400 font-semibold text-[11px]">BitTorrent TCP/uTP</span>
               <span className="text-slate-600">•</span>
-              <span className="text-blue-400 font-semibold text-[11px]">Iroh Blobs</span>
+              <span className="text-blue-400 font-semibold text-[11px]">Iroh QUIC</span>
               <span className="text-slate-600">•</span>
               <span className="text-purple-400 font-semibold text-[11px]">Nostr NIP-94</span>
             </div>
@@ -433,43 +564,17 @@ function App() {
                 transfers={transfers}
                 selectedTransfer={selectedTransfer}
                 onSelectTransfer={(t) => setSelectedTransferId(t ? t.id : null)}
-                onStreamMedia={async (item) => {
-                  let resolvedPath = item.output_folder ? `${item.output_folder}/${item.name}` : undefined;
-                  let resolvedTitle = item.name;
-                  if (item.is_torrent) {
-                    try {
-                      const files = await invoke<any[]>("get_media_files", { id: item.id });
-                      const playable = files.find((f) => f.is_video || f.is_audio);
-                      if (playable) {
-                        resolvedPath = playable.path;
-                        resolvedTitle = playable.name;
-                      }
-                    } catch {
-                      // fallback to transfer name
-                    }
-                  }
-                  setActiveMedia({
-                    id: item.id,
-                    title: resolvedTitle,
-                    protocol: item.protocol,
-                    filePath: resolvedPath,
-                  });
-                }}
+                onStreamMedia={(item) => handleStreamTransfer(item)}
                 statusFilter={activeView.replace("transfers-", "")}
                 onRefresh={fetchTransfers}
+                onNotify={notify}
               />
               {selectedTransfer && (
                 <BottomInspector
                   transfer={selectedTransfer}
                   onClose={() => setSelectedTransferId(null)}
-                  onStreamMedia={(fileName, isTorrent, filePath) =>
-                    setActiveMedia({
-                      id: selectedTransfer.id,
-                      title: fileName,
-                      protocol: isTorrent ? "BitTorrent" : "Iroh",
-                      filePath,
-                    })
-                  }
+                  onStreamMedia={(transfer, file) => handleStreamTransfer(transfer, file)}
+                  onNotify={notify}
                 />
               )}
             </div>
@@ -482,27 +587,45 @@ function App() {
                 setActiveView("transfers-all");
                 fetchTransfers();
               }}
-              onStreamMedia={(title, protocol) =>
-                setActiveMedia({
-                  id: "channel-stream",
-                  title,
-                  protocol,
-                })
-              }
+              onNotify={notify}
             />
           )}
 
-          {activeView === "search" && <Search />}
-          {activeView === "share" && <Share transfers={transfers} onRefresh={fetchTransfers} />}
-          {activeView === "trust" && <TrustManager />}
+          {activeView === "search" && (
+            <Search
+              onDownloadStarted={() => {
+                setActiveView("transfers-all");
+                fetchTransfers();
+              }}
+              onNotify={notify}
+            />
+          )}
+
+          {activeView === "share" && (
+            <Share
+              transfers={transfers}
+              onRefresh={fetchTransfers}
+              onStreamMedia={(item) => handleStreamTransfer(item)}
+              onNotify={notify}
+            />
+          )}
+
+          {activeView === "trust" && (
+            <TrustManager networkStatus={networkStatus} onNotify={notify} />
+          )}
         </main>
       </div>
 
       {/* Add Transfer Modal */}
       <AddTransferModal
         isOpen={isAddModalOpen}
+        defaultFolder={networkStatus?.default_download_dir}
         onClose={() => setIsAddModalOpen(false)}
-        onSuccess={fetchTransfers}
+        onSuccess={() => {
+          setActiveView("transfers-all");
+          fetchTransfers();
+        }}
+        onNotify={notify}
       />
 
       {/* Floating Picture-in-Picture & Modal Media Player */}
